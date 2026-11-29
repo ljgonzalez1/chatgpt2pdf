@@ -1,5 +1,5 @@
 /*
- * ChatGPT2PDF v1.0 — local, browser-console PDF exporter.
+ * ChatGPT2PDF v1.1 — local, browser-console PDF exporter.
  * Paste this entire file into DevTools Console on an open ChatGPT chat.
  * Edit the options at the END of this file before pasting, if desired.
  * Help: printChatGPTPDF.help();  Validate: printChatGPTPDF.validate({...});
@@ -16,7 +16,7 @@
   const CONFIG = Object.freeze({
     page: 'A4', margin: '5mm', landscape: false, theme: 'light',
     title: true, showMessageRoles: true, copySiteStyles: true,
-    scan: true, scrollDelay: 250, retries: 3, maxScrollSteps: 18000,
+    editedDOM: false, scan: true, scrollDelay: 250, retries: 3, maxScrollSteps: 18000,
     expand: true, expandDelay: 300, expandWait: 1500, expandRetries: 3,
     maxExpansionClicks: 18000, captureArtifacts: true, artifactWait: 850,
     maxArtifactPreviews: 400, allowPartial: false, printAutomatically: true,
@@ -40,6 +40,7 @@
     theme: spec('light | dark | current',oneOf('light','dark','current'),'Print color scheme.'),
     title: flag('Add conversation title.'), showMessageRoles: flag('Add author labels.'),
     copySiteStyles: flag('Reuse available site stylesheets and theme variables.'),
+    editedDOM: flag('Export only currently mounted, visible messages in DOM order; do not scroll or expand.'),
     scan: flag('Scan the full scrollable transcript.'), scrollDelay: int(0,10000,'Delay between scrolls (ms).'),
     retries: int(0,6,'Additional history passes.'), maxScrollSteps: int(1,100000,'Maximum scroll steps per pass.'),
     expand: flag('Open recognized inline disclosures.'), expandDelay: int(0,10000,'Minimum delay after click (ms).'),
@@ -65,8 +66,9 @@
   const tick = () => timeout(new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))),100);
   const log = (...a) => console.log(PREFIX,...a);
   const text = s => String(s??'').replace(/\s+/g,' ').trim();
-  const TURN = '[data-testid^="conversation-turn-"],section[data-turn-id],article[data-turn-id],section[data-turn],article[data-turn]';
-  const MESSAGE = '[data-message-author-role="user"],[data-message-author-role="assistant"]';
+  const TURN = '[data-testid^="conversation-turn-"],[data-turn-id],[data-turn="user"],[data-turn="assistant"]';
+  const MESSAGE = '[data-message-author-role="user"],[data-message-author-role="assistant"],[data-conversation-role="user"],[data-conversation-role="assistant"],[data-pdf-role="user"],[data-pdf-role="assistant"],[data-testid="user-message"],[data-testid="assistant-message"]';
+  const OUTSIDE = 'nav,aside,header,footer,[role="navigation"],[role="dialog"],form,[contenteditable="true"],#prompt-textarea';
   const REASON = '[data-testid*="thinking" i],[data-testid*="reasoning" i],[data-testid*="thought" i],[data-testid*="research-step" i]';
   const ACTIONS = '[data-testid="message-actions"],[data-testid="user-message-actions"],[data-testid="assistant-message-actions"],[data-testid="turn-action-bar"],[data-testid="copy-turn-action-button"],[data-testid="regenerate-turn-action-button"],[data-testid="good-response-turn-action-button"],[data-testid="bad-response-turn-action-button"],[role="tooltip"],[data-testid="message-feedback"],.sr-only';
   const SOURCE = '[data-testid*="citation" i],[data-testid*="source" i],[data-testid*="reference" i]';
@@ -93,6 +95,7 @@
     const c={...CONFIG,...options};
     if(Object.hasOwn(options,'light')&&!Object.hasOwn(options,'theme')) c.theme=options.light?'light':'dark';
     if(c.theme==='current') c.theme=currentTheme();
+    if(c.editedDOM){c.scan=false;c.expand=false;}
     c.light=c.theme==='light'; return c;
   }
   function help() {
@@ -104,12 +107,17 @@
     const s=el.ownerDocument.defaultView?.getComputedStyle(el);
     return !!s&&s.display!=='none'&&s.visibility!=='hidden'&&(el.getClientRects().length>0||s.display==='contents');
   }
-  function root() { return document.querySelector('main')||document; }
+  function ownRole(el) {
+    for(const attr of ['data-pdf-role','data-turn','data-message-author-role','data-conversation-role']){
+      const value=el.getAttribute(attr);if(value==='user'||value==='assistant')return value;
+    }
+    const test=el.getAttribute('data-testid');
+    return test==='user-message'?'user':test==='assistant-message'?'assistant':null;
+  }
   function roleOf(el) {
-    const r=el.getAttribute('data-turn')||el.getAttribute('data-message-author-role')||el.querySelector(MESSAGE)?.getAttribute('data-message-author-role');
-    if(r==='user'||r==='assistant') return r;
-    const h=el.querySelector('[data-conversation-role]')?.getAttribute('data-conversation-role');
-    return h==='user'||h==='assistant'?h:null;
+    const r=ownRole(el);if(r)return r;
+    const roles=new Set([...el.querySelectorAll(MESSAGE)].map(ownRole).filter(Boolean));
+    return roles.size===1?[...roles][0]:null;
   }
   function indexOf(el) {
     const n=/^conversation-turn-(\d+)$/.exec(el.getAttribute('data-testid')||'');
@@ -117,11 +125,23 @@
     const p=el.getAttribute('aria-posinset');
     return p&&/^\d+$/.test(p)?Number(p):null;
   }
-  function rows() {
-    const r=root();
-    const shells=[...r.querySelectorAll(TURN)].filter(e=>!e.parentElement?.closest(TURN));
-    if(shells.length) return shells.filter(e=>roleOf(e)||indexOf(e)!==null);
-    return [...r.querySelectorAll(MESSAGE)].filter(e=>!e.parentElement?.closest(MESSAGE));
+  function rows(edited=false) {
+    function find(r){
+      const candidates=[...r.querySelectorAll(`${TURN},${MESSAGE}`)].filter(e=>{
+        if(e.closest(OUTSIDE))return false;
+        // A container wrapping different authors is not itself a turn.
+        const roles=new Set([ownRole(e),...Array.from(e.querySelectorAll(MESSAGE),ownRole)].filter(Boolean));
+        if(roles.size>1)return false;
+        if(edited)return !!roleOf(e)&&isHydrated(e)&&visible(e)&&!e.closest('[hidden],[aria-hidden="true"],[inert]');
+        return !!roleOf(e)||indexOf(e)!==null;
+      });
+      const selected=new Set(candidates);
+      return candidates.filter(e=>{for(let p=e.parentElement;p;p=p.parentElement)if(selected.has(p))return false;return true;});
+    }
+    // Do not assume the first <main> is still the transcript after DOM editing.
+    const primary=document.querySelector('main');
+    const found=primary?find(primary):[];
+    return found.length?found:find(document);
   }
   function identity(el) {
     const idx=indexOf(el), id=el.getAttribute('data-turn-id')||el.getAttribute('data-message-id')||el.querySelector(MESSAGE)?.getAttribute('data-message-id');
@@ -131,6 +151,7 @@
     if(!roleOf(el)) return false;
     const messages=el.matches(MESSAGE)?[el]:[...el.querySelectorAll(MESSAGE)];
     if(messages.some(m=>text(m.textContent)||m.querySelector('img,svg,canvas,iframe,video,math,pre,table,[data-testid*="file" i]'))) return true;
+    if(ownRole(el)&&[...el.childNodes].some(n=>n.nodeType===Node.TEXT_NODE&&text(n.nodeValue)))return true;
     // Some image-generation and tool-result turns have no message-author node.
     if(el.querySelector('img,canvas,iframe,video,pre,table,.markdown,[data-testid="generated-image-gallery"],[data-testid*="file-card" i]')) return true;
     return [...el.querySelectorAll('p,li,[data-conversation-role] ~ div')].some(n=>!n.closest(ACTIONS)&&text(n.textContent).length>0);
@@ -408,7 +429,8 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
   async function printChatGPTPDF(options={}) {
     const cfg=validate(options);
     if(active)throw Error('An export is already running. Call cancelChatGPTPDF() first.');
-    if(!rows().length)throw Error('Open a ChatGPT conversation with visible messages first.');
+    const initialRows=rows(cfg.editedDOM);
+    if(!initialRows.length)throw Error('No recognizable messages found. If you edited the HTML, keep an author marker or add data-pdf-role="user" / "assistant" to each message container.');
     if(isGenerating())throw Error('A response is still generating. Finish or stop it before exporting.');
     // Synchronously open before any await, to preserve the user gesture.
     const out=window.open('','_blank');if(!out)throw Error('Popup blocked. Allow popups for ChatGPT and rerun.');
@@ -439,10 +461,10 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
     try{window.focus();}catch{}
     const entries=new Map(),known=new Map(),edges=new Map(),conflicts=new Set(),unidentified=new Set();
     const fallbackIds=new WeakMap();let fallbackSeq=0,clicks=0,passes=0,stablePasses=0,passSignature='',reachedTop=false,reachedBottom=false,captureError=null;
-    const initialScroller=getScroller(rows()[0]);const originalTop=initialScroller.scrollTop;
+    const initialScroller=getScroller(initialRows[0]);const originalTop=initialScroller.scrollTop;
     const scrollers=new Map();
     function setScroller(s){if(!scrollers.has(s)){scrollers.set(s,[s.style.scrollBehavior,s.style.overflowAnchor]);s.style.scrollBehavior='auto';s.style.overflowAnchor='none';}return s;}
-    setScroller(initialScroller);
+    if(!cfg.editedDOM)setScroller(initialScroller);
     function keyFor(row){const k=identity(row);if(k)return k;if(!fallbackIds.has(row))fallbackIds.set(row,`fallback:${++fallbackSeq}`);const f=fallbackIds.get(row);unidentified.add(f);return f;}
     function inventory(){
       const snapshot=rows(), keys=[];
@@ -501,6 +523,12 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
       return current.length;
     }
     function reportHistory(){
+      if(cfg.editedDOM){
+        const missing=[...known.keys()].filter(k=>!entries.has(k));
+        const expected=cfg.expectedTurnCount;
+        const complete=missing.length===0&&entries.size===initialRows.length&&(expected===null||entries.size===expected);
+        return {complete,missing,gaps:[],gapCount:0,expected,allIndexed:false,bounds:false,stable:false,verification:complete?'edited DOM snapshot only; full history not verified':'edited DOM snapshot incomplete'};
+      }
       const missing=[...known.keys()].filter(k=>!entries.has(k));
       const indices=[...known.values()].map(x=>x.index).filter(Number.isSafeInteger).sort((a,b)=>a-b);
       const gaps=[];let gapCount=0;
@@ -515,7 +543,17 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
       return {complete,missing,gaps,gapCount,expected,allIndexed,bounds,stable,verification:complete?(expected!==null?'user-supplied count and observed DOM':'observed contiguous indexed turns and stable full scan'):'unverified'};
     }
     try{
-      if(cfg.scan){
+      if(cfg.editedDOM){
+        passes=1;
+        // Freeze the original selection synchronously, in document order.
+        // No scrolling, re-querying or clicking: React must not restore deleted turns.
+        for(const [i,row] of initialRows.entries()){
+          assertRunning();const key=`dom:${i+1}`;
+          known.set(key,{role:roleOf(row),index:i+1});
+          capture(key,row,{complete:true,remaining:0});
+          if(entries.has(key))entries.get(key).index=i+1;
+        }
+      }else if(cfg.scan){
         for(let pass=0;pass<=cfg.retries;pass++){
           passes=pass+1;assertRunning();let s=setScroller(getScroller(rows()[0]));
           scrollToY(s,0);await tick();await delay(cfg.scrollDelay*2);await collect();
@@ -553,7 +591,7 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
     }catch(e){if(control.cancel||out.closed){if(!out.closed)out.close();active=null;return {canceled:true};}captureError=e;console.error(PREFIX,e);}
     finally{
       for(const [s,[b,a]] of scrollers){s.style.scrollBehavior=b;s.style.overflowAnchor=a;}
-      try{initialScroller.scrollTop=originalTop;}catch{}
+      if(!cfg.editedDOM)try{initialScroller.scrollTop=originalTop;}catch{}
     }
     try{
       assertRunning();if(!entries.size)throw Error('No hydrated messages were captured.');
@@ -562,6 +600,7 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
       const pendingExpansions=[...entries.values()].filter(e=>!e.expansion.complete).map(e=>({turn:e.key,...e.expansion}));
       const complete=history.complete&&!ordering.cycle&&!pendingExpansions.length&&!captureError;
       const warnings=[];
+      if(cfg.editedDOM)warnings.push('Edited DOM mode: only recognizable mounted visible messages were exported; full conversation history was not verified. No scrolling or expansion was performed.');
       if(!history.complete)warnings.push(`History not verified: ${entries.size}/${known.size} observed turns; expected ${history.expected??'unknown'}; missing ${history.missing.join(', ')||'none observed'}; index gaps ${history.gapCount}; stable full scan ${history.bounds&&history.stable}; unstable IDs ${unidentified.size+conflicts.size}.`);
       if(ordering.cycle)warnings.push('Inconsistent turn ordering was detected.');
       if(pendingExpansions.length)warnings.push(`${pendingExpansions.length} turns contain recognized disclosures that could not be fully expanded.`);
@@ -586,7 +625,7 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
       const failedImages=[...doc.images].filter(i=>!i.complete||i.naturalWidth===0).length;
       if(failedImages){warnings.push(`${failedImages} images failed to load or timed out.`);warning.textContent=warnings.join(' ');if(!warning.isConnected)main.insertBefore(warning,toolbar.nextSibling);}
       statusNode.remove();
-      const result={window:out,captured:entries.size,observed:known.size,expected:history.expected,complete,messagesComplete:history.complete,expansionsComplete:!pendingExpansions.length,verification:history.verification,passes,expandedClicks:clicks,missing:history.missing,indexGaps:history.gaps,gapCount:history.gapCount,pendingExpansions,conflicts:[...conflicts],unidentified:[...unidentified],failedImages,layoutRepairs,duplicateIds,...totals,warnings};
+      const result={window:out,editedDOM:cfg.editedDOM,captured:entries.size,observed:known.size,expected:history.expected,complete,messagesComplete:history.complete,expansionsComplete:!pendingExpansions.length,verification:history.verification,passes,expandedClicks:clicks,missing:history.missing,indexGaps:history.gaps,gapCount:history.gapCount,pendingExpansions,conflicts:[...conflicts],unidentified:[...unidentified],failedImages,layoutRepairs,duplicateIds,...totals,warnings};
       printChatGPTPDF.lastResult=result;log(result);
       if(control.cancel||out.closed)return {canceled:true};
       out.focus();if(cfg.printAutomatically&&(complete||cfg.allowPartial))out.print();else if(cfg.printAutomatically)console.warn(PREFIX,'Automatic printing skipped; review the preview or set allowPartial:true.');
@@ -600,6 +639,35 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
   log('Registered printChatGPTPDF(). Options: printChatGPTPDF.help().');
 })();
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // ---------------------------------------------------------------------------
 // USER CONFIGURATION — edit before pasting. Runs automatically.
 // ---------------------------------------------------------------------------
@@ -608,7 +676,8 @@ printChatGPTPDF({
   margin: '5mm',
   landscape: false,
   theme: 'light',
-  scan: true,
+  editedDOM: true, // false = normal full-history export
+  scan: true, // ignored in editedDOM mode
   retries: 2,
   expand: true,
   expandDelay: 150,
