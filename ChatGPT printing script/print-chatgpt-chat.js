@@ -1,5 +1,5 @@
 /*
- * ChatGPT2PDF v1.1 — local, browser-console PDF exporter.
+ * ChatGPT2PDF v1.2 — local, browser-console PDF exporter.
  * Paste this entire file into DevTools Console on an open ChatGPT chat.
  * Edit the options at the END of this file before pasting, if desired.
  * Help: printChatGPTPDF.help();  Validate: printChatGPTPDF.validate({...});
@@ -67,7 +67,8 @@
   const log = (...a) => console.log(PREFIX,...a);
   const text = s => String(s??'').replace(/\s+/g,' ').trim();
   const TURN = '[data-testid^="conversation-turn-"],[data-turn-id],[data-turn="user"],[data-turn="assistant"]';
-  const MESSAGE = '[data-message-author-role="user"],[data-message-author-role="assistant"],[data-conversation-role="user"],[data-conversation-role="assistant"],[data-pdf-role="user"],[data-pdf-role="assistant"],[data-testid="user-message"],[data-testid="assistant-message"]';
+  const MODERN_MESSAGE = '[data-response-body],[data-local-conversation-final-assistant="true"],[data-markdown-text-style="assistant-message"],[data-markdown-text-style="user-message"],[data-content-search-unit-key$=":assistant"],[data-content-search-unit-key$=":user"],[data-chatgpt-search-unit-key$=":assistant"],[data-chatgpt-search-unit-key$=":user"]';
+  const MESSAGE = '[data-message-author-role="user"],[data-message-author-role="assistant"],[data-conversation-role="user"],[data-conversation-role="assistant"],[data-pdf-role="user"],[data-pdf-role="assistant"],[data-testid="user-message"],[data-testid="assistant-message"],' + MODERN_MESSAGE;
   const OUTSIDE = 'nav,aside,header,footer,[role="navigation"],[role="dialog"],form,[contenteditable="true"],#prompt-textarea';
   const REASON = '[data-testid*="thinking" i],[data-testid*="reasoning" i],[data-testid*="thought" i],[data-testid*="research-step" i]';
   const ACTIONS = '[data-testid="message-actions"],[data-testid="user-message-actions"],[data-testid="assistant-message-actions"],[data-testid="turn-action-bar"],[data-testid="copy-turn-action-button"],[data-testid="regenerate-turn-action-button"],[data-testid="good-response-turn-action-button"],[data-testid="bad-response-turn-action-button"],[role="tooltip"],[data-testid="message-feedback"],.sr-only';
@@ -112,7 +113,15 @@
       const value=el.getAttribute(attr);if(value==='user'||value==='assistant')return value;
     }
     const test=el.getAttribute('data-testid');
-    return test==='user-message'?'user':test==='assistant-message'?'assistant':null;
+    if(test==='user-message'||test==='assistant-message')return test==='user-message'?'user':'assistant';
+    for(const attr of ['data-content-search-unit-key','data-chatgpt-search-unit-key']){
+      const match=/(?:^|:)(user|assistant)$/.exec(el.getAttribute(attr)||'');
+      if(match)return match[1];
+    }
+    const style=el.getAttribute('data-markdown-text-style');
+    if(style==='assistant-message'||style==='user-message')return style.replace('-message','');
+    if(el.hasAttribute('data-response-body')||el.getAttribute('data-local-conversation-final-assistant')==='true')return 'assistant';
+    return null;
   }
   function roleOf(el) {
     const r=ownRole(el);if(r)return r;
@@ -128,7 +137,13 @@
   function rows(edited=false) {
     function find(r){
       const candidates=[...r.querySelectorAll(`${TURN},${MESSAGE}`)].filter(e=>{
-        if(e.closest(OUTSIDE))return false;
+        if(e.closest(OUTSIDE)||e.closest(ACTIONS))return false;
+        // Accessible author headings are labels, never message bodies.
+        if(e.matches('h1,h2,h3,h4,h5,h6')&&!e.hasAttribute('data-pdf-role'))return false;
+        // A final-response wrapper may also include feedback and toolbars. Prefer
+        // actual response bodies, unless the wrapper has an explicit manual role.
+        if(!e.hasAttribute('data-pdf-role')&&e.matches('[data-local-conversation-final-assistant="true"]')&&e.querySelector('[data-response-body]'))return false;
+        if(!e.hasAttribute('data-pdf-role')&&e.matches('[data-content-search-unit-key],[data-chatgpt-search-unit-key]')&&e.querySelector('[data-response-body]'))return false;
         // A container wrapping different authors is not itself a turn.
         const roles=new Set([ownRole(e),...Array.from(e.querySelectorAll(MESSAGE),ownRole)].filter(Boolean));
         if(roles.size>1)return false;
@@ -144,14 +159,14 @@
     return found.length?found:find(document);
   }
   function identity(el) {
-    const idx=indexOf(el), id=el.getAttribute('data-turn-id')||el.getAttribute('data-message-id')||el.querySelector(MESSAGE)?.getAttribute('data-message-id');
+    const idx=indexOf(el), id=el.getAttribute('data-turn-id')||el.getAttribute('data-message-id')||el.getAttribute('data-response-body')||el.getAttribute('data-chatgpt-selection-message-id')||el.getAttribute('data-content-search-unit-key')||el.getAttribute('data-chatgpt-search-unit-key')||el.querySelector(MESSAGE)?.getAttribute('data-message-id')||el.querySelector('[data-response-body]')?.getAttribute('data-response-body');
     return idx!==null?`i:${idx}`:id?`id:${id}`:null;
   }
   function isHydrated(el) {
     if(!roleOf(el)) return false;
     const messages=el.matches(MESSAGE)?[el]:[...el.querySelectorAll(MESSAGE)];
     if(messages.some(m=>text(m.textContent)||m.querySelector('img,svg,canvas,iframe,video,math,pre,table,[data-testid*="file" i]'))) return true;
-    if(ownRole(el)&&[...el.childNodes].some(n=>n.nodeType===Node.TEXT_NODE&&text(n.nodeValue)))return true;
+    if(ownRole(el)&&(text(el.textContent)||el.querySelector('img,svg,canvas,iframe,video,math,pre,table')))return true;
     // Some image-generation and tool-result turns have no message-author node.
     if(el.querySelector('img,canvas,iframe,video,pre,table,.markdown,[data-testid="generated-image-gallery"],[data-testid*="file-card" i]')) return true;
     return [...el.querySelectorAll('p,li,[data-conversation-role] ~ div')].some(n=>!n.closest(ACTIONS)&&text(n.textContent).length>0);
@@ -296,6 +311,7 @@
     try {dst=replaceTag?doc.createElement(replaceTag):doc.createElementNS(src.namespaceURI,src.localName);}catch{dst=make(doc,'div');}
     for(const attr of src.attributes) {
       const name=attr.name.toLowerCase(),value=attr.value;
+      if(name==='data-theme'&&(value==='dark'||value==='light')){dst.setAttribute(name,cfg.theme);continue;}
       if(name.startsWith('on')||['autofocus','contenteditable','tabindex','srcdoc','nonce','action','formaction','ping','srcset','sizes','popover','popovertarget','autoplay','inert','is'].includes(name))continue;
       if(isButton&&['role','aria-expanded','aria-controls','aria-haspopup','type','disabled'].includes(name))continue;
       if(name==='href'||name==='xlink:href'||name==='src'||name==='poster') {
@@ -360,6 +376,7 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
 .gp-body :is(.markdown,.prose) :is([class*="overflow-x-auto"],[class*="overflow-y-auto"],[class*="max-h-"]) {overflow:visible!important;max-height:none!important;}
 .gp-body :is([class*="line-clamp"],[class*="truncate"]) {text-overflow:clip!important;-webkit-line-clamp:unset!important;white-space:normal!important;}
 .gp-body :is([class*="sticky"],[class*="fixed"]) {position:static!important;}
+.gp-body :is([class*="TableViewport-"],[class*="TableFrame-"]) {width:100%!important;max-width:100%!important;min-width:0!important;overflow:visible!important;height:auto!important;max-height:none!important;}
 .gp-body table {width:100%!important;max-width:100%!important;border-collapse:collapse!important;table-layout:auto;display:table!important;}
 .gp-body thead {display:table-header-group!important;}.gp-body tbody{display:table-row-group!important;}.gp-body tr{display:table-row!important;break-inside:avoid;}
 .gp-body :is(td,th) {display:table-cell!important;vertical-align:top;border-bottom:1px solid ${border};padding:5px 6px!important;white-space:normal!important;overflow-wrap:anywhere!important;min-width:0!important;font-size:0.91em;}
@@ -594,7 +611,7 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
       if(!cfg.editedDOM)try{initialScroller.scrollTop=originalTop;}catch{}
     }
     try{
-      assertRunning();if(!entries.size)throw Error('No hydrated messages were captured.');
+      assertRunning();if(!entries.size)throw Error(`No rendered messages could be copied (${initialRows.length} candidates, ${known.size} observed). ${captureError?.message||'Run printChatGPTPDF.diagnose() in the original conversation.'}`);
       status('Preparing print layout…');
       const history=reportHistory();const ordering=orderEntries(entries,edges);
       const pendingExpansions=[...entries.values()].filter(e=>!e.expansion.complete).map(e=>({turn:e.key,...e.expansion}));
@@ -635,24 +652,13 @@ html,body,.gp-chat {-webkit-print-color-adjust:exact!important;print-color-adjus
   }
   window.printChatGPTPDF=printChatGPTPDF;
   window.cancelChatGPTPDF=()=>{if(active){active.cancel=true;return true;}return false;};
+  printChatGPTPDF.diagnose=()=>{
+    const candidates=rows(true).map(el=>({role:roleOf(el),tag:el.localName,marker:[...el.attributes].filter(a=>a.name.startsWith('data-')).map(a=>a.name).join(', '),textLength:text(el.textContent).length,images:el.querySelectorAll('img').length,tables:el.querySelectorAll('table').length,graphics:el.querySelectorAll('svg,canvas').length}));
+    console.table(candidates);return {count:candidates.length,candidates};
+  };
   printChatGPTPDF.help=help;printChatGPTPDF.validate=validate;printChatGPTPDF.defaults=CONFIG;printChatGPTPDF.lastResult=null;
   log('Registered printChatGPTPDF(). Options: printChatGPTPDF.help().');
 })();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -676,7 +682,7 @@ printChatGPTPDF({
   margin: '5mm',
   landscape: false,
   theme: 'light',
-  editedDOM: true, // false = normal full-history export
+  editedDOM: false, // false = normal full-history export
   scan: true, // ignored in editedDOM mode
   retries: 2,
   expand: true,
